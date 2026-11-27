@@ -1927,7 +1927,8 @@ class UniformLineScanWorker(QThread):
                 self.scan_params.get('_daq_trigger_terminal', 'RSE')):
             self.scanStopped.emit('上升沿等待已停止')
             return False
-        self.shutterCommandSent.emit('检测到新的上升沿，开始本次移动。')
+        column = self._hologram_line_context.get('column', '?')
+        self.shutterCommandSent.emit(f'第 {column} 列：检测到 Dev1/ai0 上升沿（低于 2.5 V → ≥ 2.5 V），开始匀速扫描。')
         return True
 
     def run(self):
@@ -1981,12 +1982,6 @@ class UniformLineScanWorker(QThread):
                     self.scanCountdownChanged.emit(f"第 {index}/{total} 条：准备振镜两路点列", -1, -1)
                     self.galvo_runner.prepare_line(index)
                     self.shutterCommandSent.emit(f"振镜第 {index} 列两路点列已准备，等待开快门启动。")
-                if index > 1 and self.scan_params.get('daq_trigger_enabled'):
-                    if not self._sleep_interruptible(stable_ms, "终点稳定等待"):
-                        self.scanStopped.emit("匀速扫描被停止")
-                        return
-                    if not self._wait_motion_trigger(f'第 {index}/{total} 列：等待上升沿后换列、返回起点'):
-                        return
                 self.lineStarted.emit(index, total, x, y_start, y_end)
                 self.scanCountdownChanged.emit(f"第 {index}/{total} 条：移动到 X={x:.6f}", -1, -1)
                 self.controller.set_motion_parameters("X", reset_speed, acc, dec)
@@ -2308,7 +2303,7 @@ class MovementParametersCard(QFrame):
         save.setMinimumHeight(38)
         save.clicked.connect(self.saveConfigRequested)
         self.daq_trigger_enabled = QCheckBox('启用采集卡上升沿触发移动（匀速扫描）')
-        self.daq_trigger_enabled.setToolTip('Dev1/ai0，阈值 2.5 V。先到列起点并稳定，再等新的上升沿开始扫描；终点稳定后等新的上升沿换列回程，下一列起点稳定后再次等待触发。最后一列完成后保持终点。接法使用采集卡页面设置。')
+        self.daq_trigger_enabled.setToolTip('Dev1/ai0，阈值 2.5 V。先到列起点并稳定，再等新的上升沿开始扫描；列终点不执行稳定等待或触发等待，直接换列回程；下一列起点稳定后再次等待触发。最后一列完成后保持终点。接法使用采集卡页面设置。')
         self.daq_trigger_enabled.toggled.connect(self.parametersChanged)
         file_layout.addWidget(self.daq_trigger_enabled)
         file_layout.addWidget(save)
