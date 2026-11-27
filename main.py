@@ -23,6 +23,8 @@ from device_controllers import (
 
 from serial_controller.serial_gui import Window as SerialControlPage
 from galvo_scan import GalvoScanSettings, GalvoScanRunner, load_galvo_master
+from daq_page import DaqPage
+from scan_trigger import wait_for_rising_edge
 from hologram_report import export_report
 from hologram_player import HologramSettings, HologramPlayer, ShutterTimeline, load_hologram_excel, schedule_offsets, column_sequences
 
@@ -1918,6 +1920,16 @@ class UniformLineScanWorker(QThread):
             values.append(end)
         return values
 
+    def _wait_motion_trigger(self, message):
+        self.scanCountdownChanged.emit(message, -1, -1)
+        self.shutterCommandSent.emit(message + '（Dev1/ai0，2.5 V）')
+        if not wait_for_rising_edge(lambda: self._stop_event,
+                self.scan_params.get('_daq_trigger_terminal', 'RSE')):
+            self.scanStopped.emit('上升沿等待已停止')
+            return False
+        self.shutterCommandSent.emit('检测到新的上升沿，开始本次移动。')
+        return True
+
     def run(self):
         shutter_open = False
         try:
@@ -1969,6 +1981,12 @@ class UniformLineScanWorker(QThread):
                     self.scanCountdownChanged.emit(f"第 {index}/{total} 条：准备振镜两路点列", -1, -1)
                     self.galvo_runner.prepare_line(index)
                     self.shutterCommandSent.emit(f"振镜第 {index} 列两路点列已准备，等待开快门启动。")
+                if index > 1 and self.scan_params.get('daq_trigger_enabled'):
+                    if not self._sleep_interruptible(stable_ms, "终点稳定等待"):
+                        self.scanStopped.emit("匀速扫描被停止")
+                        return
+                    if not self._wait_motion_trigger(f'第 {index}/{total} 列：等待上升沿后换列、返回起点'):
+                        return
                 self.lineStarted.emit(index, total, x, y_start, y_end)
                 self.scanCountdownChanged.emit(f"第 {index}/{total} 条：移动到 X={x:.6f}", -1, -1)
                 self.controller.set_motion_parameters("X", reset_speed, acc, dec)
@@ -1986,6 +2004,10 @@ class UniformLineScanWorker(QThread):
                 if not self._sleep_interruptible(stable_ms, "到位稳定等待"):
                     self.scanStopped.emit("匀速扫描被停止")
                     return
+
+                if self.scan_params.get('daq_trigger_enabled'):
+                    if not self._wait_motion_trigger(f'第 {index}/{total} 列：起点已稳定，等待上升沿开始匀速扫描'):
+                        return
 
                 self.scanCountdownChanged.emit(
                     f"第 {index}/{total} 条：Y 匀速扫描，等待开快门位置 {open_y:.6f}",
@@ -2285,6 +2307,10 @@ class MovementParametersCard(QFrame):
         save.setObjectName("primaryButton")
         save.setMinimumHeight(38)
         save.clicked.connect(self.saveConfigRequested)
+        self.daq_trigger_enabled = QCheckBox('启用采集卡上升沿触发移动（匀速扫描）')
+        self.daq_trigger_enabled.setToolTip('Dev1/ai0，阈值 2.5 V。先到列起点并稳定，再等新的上升沿开始扫描；终点稳定后等新的上升沿换列回程，下一列起点稳定后再次等待触发。最后一列完成后保持终点。接法使用采集卡页面设置。')
+        self.daq_trigger_enabled.toggled.connect(self.parametersChanged)
+        file_layout.addWidget(self.daq_trigger_enabled)
         file_layout.addWidget(save)
 
         layout.addWidget(file_box)
@@ -2305,6 +2331,7 @@ class MovementParametersCard(QFrame):
             "scan_file": self.scan_file.text().strip(),
             **self.hologram.config_values(),
             **self.galvo.config_values(),
+            "daq_trigger_enabled": self.daq_trigger_enabled.isChecked(),
         }
 
     def config_values(self):
@@ -2318,6 +2345,7 @@ class MovementParametersCard(QFrame):
             "scan_file": self.scan_file.text(),
             **self.hologram.config_values(),
             **self.galvo.config_values(),
+            "daq_trigger_enabled": self.daq_trigger_enabled.isChecked(),
         }
         values.update({key: edit.text() for key, edit in self.limit_edits.items()})
         return values
@@ -2325,6 +2353,7 @@ class MovementParametersCard(QFrame):
     def apply_config(self, config: dict):
         self.hologram.apply_config(config)
         self.galvo.apply_config(config)
+        self.daq_trigger_enabled.setChecked(bool(config.get("daq_trigger_enabled", False)))
         for key, label in {
             "velocity": "速度 (mm/s)",
             "step": "步进 (mm)",
@@ -2493,7 +2522,7 @@ class LeftSidebar(QFrame):
         layout.addLayout(grid); root.addWidget(panel)
         nav = QFrame(); nav.setObjectName("navPanel"); nv = QVBoxLayout(nav); nv.setContentsMargins(0,0,0,0); nv.setSpacing(0)
         group = QButtonGroup(self); group.setExclusive(True); self.buttons=[]
-        for i, (text, icon) in enumerate((("轴控制","home"),("振镜控制","shutter"),("运动设置","gear"),("I/O 与状态","io"),("日志记录","log"),("关于","info"))):
+        for i, (text, icon) in enumerate((("轴控制","home"),("振镜控制","shutter"),("采集卡","io"),("运动设置","gear"),("I/O 与状态","io"),("日志记录","log"),("关于","info"))):
             btn = NavButton(text, icon); btn.clicked.connect(lambda checked=False, n=i: self.pageSelected.emit(n))
             group.addButton(btn, i); nv.addWidget(btn); self.buttons.append(btn)
         nv.addStretch(); root.addWidget(nav, 1); self.buttons[0].setChecked(True)
@@ -2565,6 +2594,10 @@ class MainWindow(QMainWindow):
         self.sc20_page = SerialControlPage(self)
         self.sc20_page.shutdownFinished.connect(self.close)
         self.stack.addWidget(self.sc20_page)
+        self.daq_page = DaqPage(self)
+        self.daq_page.scan_trigger_busy = lambda: bool(self.scan_worker and self.scan_worker.isRunning() and getattr(self.scan_worker, 'scan_params', {}).get('daq_trigger_enabled'))
+        self.daq_page.shutdownFinished.connect(self.close)
+        self.stack.addWidget(QWidget())  # Navigation placeholder; DAQ bypasses the scroll area.
         self.motion_settings_page = MotionSettingsPage(); self.stack.addWidget(self.motion_settings_page)
         # Move the existing frequency editor; configuration still reads this same widget.
         uniform_layout = self.dashboard.uniform_scan_settings.layout()
@@ -2579,7 +2612,10 @@ class MainWindow(QMainWindow):
         self.page_scroll.setWidgetResizable(True)
         self.page_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.page_scroll.setWidget(self.stack)
-        rl.addWidget(self.page_scroll,1); bl.addWidget(right,1); outer.addWidget(body,1); outer.addWidget(self.build_statusbar())
+        self.content_stack = QStackedWidget()
+        self.content_stack.addWidget(self.page_scroll)
+        self.content_stack.addWidget(self.daq_page)
+        rl.addWidget(self.content_stack,1); bl.addWidget(right,1); outer.addWidget(body,1); outer.addWidget(self.build_statusbar())
         self.sidebar.pageSelected.connect(self.switch_page); self.sidebar.connectRequested.connect(self.connect_device); self.sidebar.disconnectRequested.connect(self.disconnect_device)
         d=self.dashboard
         d.axisCommandRequested.connect(self.handle_axis_command); d.scanCommandRequested.connect(self.handle_scan_command); d.scanParametersChanged.connect(self.refresh_scan_preview)
@@ -2594,7 +2630,7 @@ class MainWindow(QMainWindow):
     def build_topbar(self):
         bar=QFrame(); bar.setObjectName("topTabBar"); bar.setFixedHeight(58); l=QHBoxLayout(bar); l.setContentsMargins(24,0,26,0); l.setSpacing(22)
         self.top_tabs=[]; group=QButtonGroup(self); group.setExclusive(True)
-        for i,text in enumerate(("轴控制","振镜控制","运动设置")):
+        for i,text in enumerate(("轴控制","振镜控制","采集卡","运动设置")):
             b=QPushButton(text); b.setObjectName("topTabButton"); b.setCheckable(True); b.setFixedHeight(56); b.clicked.connect(lambda checked=False,n=i:self.switch_page(n)); group.addButton(b,i); l.addWidget(b); self.top_tabs.append(b)
         self.top_tabs[0].setChecked(True); l.addStretch()
         alarm_icon = QLabel("▲"); alarm_icon.setObjectName("alarmIcon"); l.addWidget(alarm_icon)
@@ -2718,6 +2754,7 @@ class MainWindow(QMainWindow):
 
     def switch_page(self,index):
         self.stack.setCurrentIndex(index)
+        self.content_stack.setCurrentIndex(1 if index == 2 else 0)
         if 0<=index<len(self.sidebar.buttons): self.sidebar.buttons[index].setChecked(True)
         for i,b in enumerate(self.top_tabs): b.setChecked(i==index)
 
@@ -3158,6 +3195,12 @@ class MainWindow(QMainWindow):
             if v["mode"] not in ("匀速运动曝光", "匀速扫描") and not v.get("output_dir"):
                 raise RuntimeError("请填写扫描结果保存文件夹地址。")
             p = self.motion_settings_page.params.values()
+            if v.get('daq_trigger_enabled'):
+                if v['mode'] != '匀速扫描':
+                    raise ValueError('采集卡上升沿触发仅适用于匀速扫描。')
+                if self.daq_page.worker is not None:
+                    raise ValueError('请先在采集卡页面断开采集，扫描触发需要独占 Dev1/ai0。')
+                v['_daq_trigger_terminal'] = ('RSE', 'NRSE', 'DIFF')[self.daq_page.terminal.currentIndex()]
             self.prepare_holograms(v)
             self.prepare_galvo_scan(v)
             self.save_config(show_message=False)
@@ -3760,6 +3803,9 @@ class MainWindow(QMainWindow):
         self.scan_settings_card.set_screens(QApplication.screens())
 
     def closeEvent(self,event):
+        if not self.daq_page.request_shutdown():
+            event.ignore()
+            return
         self.stop_scan()
         self.dispose_holograms()
         self.close_scan_image()
